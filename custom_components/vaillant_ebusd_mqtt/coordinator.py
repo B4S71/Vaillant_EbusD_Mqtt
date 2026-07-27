@@ -4,6 +4,16 @@ A single coordinator subscribes once to every raw ebusd topic, keeps the latest
 values, and fans changes out to all entities via the dispatcher. This keeps the
 native primitive entities (select/number) and the combined climate/water_heater
 entities in sync without each opening its own MQTT subscription.
+
+Two things make this more than a one-shot subscribe:
+
+* ebusd publishes without the retain flag, so a passive listener starts out
+  blank and only fills in as ebusd's own poll cycle comes round -- which for
+  the timer topics can take hours. ``async_request_refresh`` asks ebusd to read
+  each message now (``<topic>/get``) instead of waiting.
+* MQTT subscriptions are owned by the MQTT config entry. Reloading it tears
+  ours down and nothing re-creates them, which would leave every entity quietly
+  serving stale cached values. We watch the connection state and re-subscribe.
 """
 from __future__ import annotations
 
@@ -15,6 +25,7 @@ from typing import Any
 from homeassistant.components import mqtt
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers.dispatcher import (
     async_dispatcher_connect,
     async_dispatcher_send,
@@ -51,14 +62,38 @@ class VaillantCoordinator:
         # raw hmu state string ("heating" / "cooling" / "ready" / ...)
         self.hmu_state: str | None = None
         self._unsubs: list[Callable[[], None]] = []
+        self._conn_unsub: Callable[[], None] | None = None
 
     @property
     def signal(self) -> str:
         """Dispatcher signal fired whenever any cached value changes."""
         return f"{DOMAIN}_{self.entry.entry_id}_update"
 
+    @property
+    def _subscribed_topics(self) -> list[str]:
+        """Every ebusd topic this coordinator listens on."""
+        topics = [f"{self._base}/{name}" for name in SCALAR_TOPICS]
+        topics.append(f"{self._mqtt_prefix}/{HMU_STATE_SUFFIX}")
+        topics.extend(
+            f"{self._base}/{timer}_{day}" for timer in TIMER_TOPICS for day in DAYS
+        )
+        return topics
+
     # -- setup / teardown ---------------------------------------------------
     async def async_setup(self) -> None:
+        if not await mqtt.async_wait_for_mqtt_client(self.hass):
+            raise ConfigEntryNotReady("MQTT client is not available")
+        await self._async_subscribe_all()
+        # Fires on every MQTT (re)connect, including after the MQTT config entry
+        # is reloaded. This is a dispatcher signal on hass, not on the MQTT
+        # entry, so it outlives that reload -- which is what lets us notice it.
+        self._conn_unsub = mqtt.async_subscribe_connection_status(
+            self.hass, self._on_mqtt_connection_change
+        )
+        await self.async_request_refresh()
+
+    async def _async_subscribe_all(self) -> None:
+        self._async_drop_subscriptions()
         for name in SCALAR_TOPICS:
             self._unsubs.append(
                 await mqtt.async_subscribe(
@@ -80,10 +115,54 @@ class VaillantCoordinator:
                     )
                 )
 
-    def async_unload(self) -> None:
+    @callback
+    def _async_drop_subscriptions(self) -> None:
         for unsub in self._unsubs:
-            unsub()
+            try:
+                unsub()
+            except (KeyError, AttributeError):
+                # The MQTT entry was torn down under us, taking the subscription
+                # with it; the unsub closure now points at a dead client.
+                pass
         self._unsubs.clear()
+
+    @callback
+    def _on_mqtt_connection_change(self, connected: bool) -> None:
+        if not connected:
+            return
+        self.entry.async_create_task(
+            self.hass, self._async_resubscribe(), "vaillant_ebusd_resubscribe"
+        )
+
+    async def _async_resubscribe(self) -> None:
+        _LOGGER.debug(
+            "MQTT reconnected, re-subscribing to %d ebusd topics",
+            len(self._subscribed_topics),
+        )
+        await self._async_subscribe_all()
+        await self.async_request_refresh()
+
+    async def async_request_refresh(self) -> None:
+        """Ask ebusd to read every topic we listen on and publish the result.
+
+        Publishing to ``<topic>/get`` triggers an ebusd read. Without this the
+        integration would show nothing after a setup or reload until ebusd next
+        polled each message on its own schedule.
+
+        Priming is best effort: ebusd answers low-priority messages on its own
+        schedule regardless, so a failure here must never fail setup.
+        """
+        try:
+            for topic in self._subscribed_topics:
+                await mqtt.async_publish(self.hass, f"{topic}/get", "")
+        except HomeAssistantError as err:
+            _LOGGER.warning("Could not request ebusd values: %s", err)
+
+    def async_unload(self) -> None:
+        if self._conn_unsub is not None:
+            self._conn_unsub()
+            self._conn_unsub = None
+        self._async_drop_subscriptions()
 
     # -- message handlers ---------------------------------------------------
     def _make_scalar_handler(self, name: str):

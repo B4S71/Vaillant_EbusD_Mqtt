@@ -76,6 +76,20 @@ Timer payloads use the standard ebusd format (up to 3 windows/day, `-:-` = empty
 {"from":"06:00","to":"21:00","from_2":"-:-","to_2":"-:-","from_3":"-:-","to_3":"-:-"}
 ```
 
+### Reading and reconnecting
+
+ebusd publishes without the retain flag, so a listener that has just started knows
+nothing until ebusd next polls each message — for the timer topics that can be hours.
+On setup, and again after every MQTT reconnect, the integration publishes an empty
+payload to `<topic>/get` for each topic above, which makes ebusd read the message now
+and publish the result. These are read requests only; nothing is written to the heat
+pump.
+
+Reconnect handling matters because MQTT subscriptions belong to the MQTT config entry:
+reloading that entry (or changing its options) tears down this integration's
+subscriptions, and without re-subscribing the entities would keep serving their last
+cached values indefinitely.
+
 ## Weekly planners as calendars
 
 Each weekly planner is a two-way `calendar` entity. Events are the daily comfort
