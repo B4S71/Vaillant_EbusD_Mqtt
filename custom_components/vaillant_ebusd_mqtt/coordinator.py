@@ -17,6 +17,7 @@ Two things make this more than a one-shot subscribe:
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable
@@ -46,6 +47,12 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Seconds between ebusd read requests. ebusd services on-demand reads from a
+# short queue and each one costs a bus transaction, so a burst is mostly
+# dropped -- measured as roughly one topic landing per burst, whatever its
+# size. Pacing them lands the rest.
+READ_REQUEST_SPACING = 0.5
+
 
 class VaillantCoordinator:
     """Owns the MQTT subscriptions and the cached ebusd state."""
@@ -63,6 +70,7 @@ class VaillantCoordinator:
         self.hmu_state: str | None = None
         self._unsubs: list[Callable[[], None]] = []
         self._conn_unsub: Callable[[], None] | None = None
+        self._refresh_task: asyncio.Task | None = None
 
     @property
     def signal(self) -> str:
@@ -90,7 +98,7 @@ class VaillantCoordinator:
         self._conn_unsub = mqtt.async_subscribe_connection_status(
             self.hass, self._on_mqtt_connection_change
         )
-        await self.async_request_refresh()
+        self._async_schedule_refresh()
 
     async def _async_subscribe_all(self) -> None:
         self._async_drop_subscriptions()
@@ -140,25 +148,42 @@ class VaillantCoordinator:
             len(self._subscribed_topics),
         )
         await self._async_subscribe_all()
-        await self.async_request_refresh()
+        self._async_schedule_refresh()
+
+    @callback
+    def _async_schedule_refresh(self) -> None:
+        """Prime state in the background.
+
+        Never awaited by setup: the requests are deliberately paced, so awaiting
+        them would stall config entry setup for the whole run.
+        """
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return
+        self._refresh_task = self.entry.async_create_task(
+            self.hass, self.async_request_refresh(), "vaillant_ebusd_refresh"
+        )
 
     async def async_request_refresh(self) -> None:
         """Ask ebusd to read every topic we listen on and publish the result.
 
         Publishing to ``<topic>/get`` triggers an ebusd read. Without this the
         integration would show nothing after a setup or reload until ebusd next
-        polled each message on its own schedule.
+        polled each message on its own schedule -- hours, for the timer topics.
 
-        Priming is best effort: ebusd answers low-priority messages on its own
-        schedule regardless, so a failure here must never fail setup.
+        Best effort: ebusd answers on its own schedule regardless, so nothing
+        here may propagate into setup.
         """
         try:
             for topic in self._subscribed_topics:
                 await mqtt.async_publish(self.hass, f"{topic}/get", "")
+                await asyncio.sleep(READ_REQUEST_SPACING)
         except HomeAssistantError as err:
             _LOGGER.warning("Could not request ebusd values: %s", err)
 
     def async_unload(self) -> None:
+        if self._refresh_task is not None:
+            self._refresh_task.cancel()
+            self._refresh_task = None
         if self._conn_unsub is not None:
             self._conn_unsub()
             self._conn_unsub = None

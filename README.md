@@ -85,6 +85,11 @@ payload to `<topic>/get` for each topic above, which makes ebusd read the messag
 and publish the result. These are read requests only; nothing is written to the heat
 pump.
 
+The requests are paced (one every 0.5 s) and run in the background, because ebusd
+services on-demand reads from a short queue and drops most of a burst — sending all
+of them at once lands roughly one. Expect the values, and therefore the calendars, to
+fill in over about half a minute after a restart rather than instantly.
+
 Reconnect handling matters because MQTT subscriptions belong to the MQTT config entry:
 reloading that entry (or changing its options) tears down this integration's
 subscriptions, and without re-subscribing the entities would keep serving their last
