@@ -1,6 +1,8 @@
 """Combined heating/cooling climate entity over the coordinator state."""
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 import voluptuous as vol
 from homeassistant.components.climate import (
     ClimateEntity,
@@ -10,10 +12,13 @@ from homeassistant.components.climate import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import entity_platform
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_track_point_in_time
+from homeassistant.util import dt as dt_util
 
 from .const import (
     COOLING_MAX_TEMP,
@@ -28,13 +33,20 @@ from .const import (
     T_ROOM_HUMIDITY,
     T_Z1_COOLING_TEMP,
     T_Z1_DAY_TEMP,
+    T_Z1_NIGHT_TEMP,
     T_Z1_OPMODE,
     T_Z1_OPMODE_COOLING,
     T_Z1_ROOM_TEMP,
     TEMP_STEP,
+    WEEKDAY_TO_DAY,
 )
 from .coordinator import VaillantCoordinator, VaillantEntity
-from .timeprog import payload_from_slots, slots_from_day
+from .timeprog import (
+    is_in_day_window,
+    next_window_boundary,
+    payload_from_slots,
+    slots_from_day,
+)
 
 
 async def async_setup_entry(
@@ -61,7 +73,7 @@ async def async_setup_entry(
 
 class VaillantHeatingClimate(VaillantEntity, ClimateEntity):
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.AUTO, HVACMode.HEAT, HVACMode.COOL]
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE_RANGE
@@ -75,6 +87,63 @@ class VaillantHeatingClimate(VaillantEntity, ClimateEntity):
     def __init__(self, coordinator: VaillantCoordinator) -> None:
         super().__init__(coordinator, DEVICE_HEATING)
         self._attr_unique_id = f"{coordinator.entry.entry_id}_heating"
+        self._boundary_unsub: CALLBACK_TYPE | None = None
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            async_dispatcher_connect(
+                self.hass, self.coordinator.signal, self._handle_coordinator_update
+            )
+        )
+        self.async_on_remove(self._cancel_boundary_timer)
+        self._schedule_next_boundary()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        self._schedule_next_boundary()
+        self.async_write_ha_state()
+
+    @callback
+    def _handle_schedule_boundary(self, _now: datetime) -> None:
+        self._boundary_unsub = None
+        self._schedule_next_boundary()
+        self.async_write_ha_state()
+
+    @callback
+    def _cancel_boundary_timer(self) -> None:
+        if self._boundary_unsub is not None:
+            self._boundary_unsub()
+            self._boundary_unsub = None
+
+    @callback
+    def _schedule_next_boundary(self) -> None:
+        self._cancel_boundary_timer()
+        now = dt_util.now()
+        day = WEEKDAY_TO_DAY[now.weekday()]
+        day_data = self.coordinator.get_timer_day(T_HEATING_TIMER, day)
+        boundary = next_window_boundary(now, day_data) + timedelta(seconds=1)
+        self._boundary_unsub = async_track_point_in_time(
+            self.hass, self._handle_schedule_boundary, boundary
+        )
+
+    def _is_night_period(self, now: datetime | None = None) -> bool:
+        """Return True when heating is currently in its night/setback period."""
+        mode = self.coordinator.get_str(T_Z1_OPMODE)
+        if mode == "night":
+            return True
+        if mode == "day":
+            return False
+        now = now or dt_util.now()
+        day = WEEKDAY_TO_DAY[now.weekday()]
+        in_day = is_in_day_window(
+            now, self.coordinator.get_timer_day(T_HEATING_TIMER, day)
+        )
+        if in_day is None:
+            return False
+        return not in_day
+
+    def _active_heating_temp_topic(self) -> str:
+        return T_Z1_NIGHT_TEMP if self._is_night_period() else T_Z1_DAY_TEMP
 
     @property
     def hvac_mode(self) -> HVACMode:
@@ -132,16 +201,16 @@ class VaillantHeatingClimate(VaillantEntity, ClimateEntity):
         return HVACAction.IDLE
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self.coordinator.get_float(T_Z1_ROOM_TEMP)
 
     @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         return self.coordinator.get_float(T_Z1_COOLING_TEMP)
 
     @property
-    def target_temperature_low(self) -> float | None:
-        return self.coordinator.get_float(T_Z1_DAY_TEMP)
+    def native_target_temperature_low(self) -> float | None:
+        return self.coordinator.get_float(self._active_heating_temp_topic())
 
     @property
     def preset_mode(self) -> str:
@@ -156,7 +225,9 @@ class VaillantHeatingClimate(VaillantEntity, ClimateEntity):
 
     @property
     def extra_state_attributes(self) -> dict:
-        attrs: dict = {}
+        attrs: dict = {
+            "heating_period": "night" if self._is_night_period() else "day",
+        }
         humidity = self.coordinator.get_float(T_ROOM_HUMIDITY)
         if humidity is not None:
             attrs["current_humidity"] = humidity
@@ -185,10 +256,25 @@ class VaillantHeatingClimate(VaillantEntity, ClimateEntity):
         await self.coordinator.async_publish_scalar(T_Z1_OPMODE_COOLING, cool_val)
 
     async def async_set_temperature(self, **kwargs) -> None:
-        if (high := kwargs.get("target_temp_high")) is not None:
+        high = kwargs.get("target_temp_high")
+        low = kwargs.get("target_temp_low")
+        heating_topic = self._active_heating_temp_topic()
+
+        if high is not None and low is not None:
+            high_val = float(high)
+            low_val = float(low)
+            high_changed = self.coordinator.get_float(T_Z1_COOLING_TEMP) != high_val
+            low_changed = self.coordinator.get_float(heating_topic) != low_val
+            if high_changed or not low_changed:
+                await self.coordinator.async_publish_scalar(T_Z1_COOLING_TEMP, high_val)
+            if low_changed or not high_changed:
+                await self.coordinator.async_publish_scalar(heating_topic, low_val)
+            return
+
+        if high is not None:
             await self.coordinator.async_publish_scalar(T_Z1_COOLING_TEMP, float(high))
-        if (low := kwargs.get("target_temp_low")) is not None:
-            await self.coordinator.async_publish_scalar(T_Z1_DAY_TEMP, float(low))
+        if low is not None:
+            await self.coordinator.async_publish_scalar(heating_topic, float(low))
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         if self.hvac_mode == HVACMode.COOL:

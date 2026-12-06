@@ -9,7 +9,7 @@ Mirrors the **Vaillant app** structure natively in Home Assistant. Every option 
 The integration creates **two devices**:
 
 ### Heating System
-- **`climate`** entity — combined heating/cooling (HVAC mode, comfort/sleep preset, target temperatures)
+- **`climate`** entity — combined heating/cooling (HVAC mode, comfort/sleep preset, cooling target + automatic day/night heating target following `Z1OpMode` and `Z1Timer`)
 - **`select`** Heating mode — `off / auto / day / night` (`Z1OpMode`)
 - **`select`** Cooling mode — `off / auto / day` (`Z1OpModeCooling`)
 - **`number`** Heating day / night temperature (`Z1DayTemp`, `Z1NightTemp`)
@@ -128,6 +128,9 @@ Same as above but for the hot water circuit (`water_heater` entity).
 Raises the hot water setpoint to the maximum once for a legionella protection cycle.
 
 ## State attributes
+
+The `climate` entity also exposes `heating_period` (`"day"` or `"night"`) indicating
+whether `target_temp_low` currently reflects and controls `Z1DayTemp` or `Z1NightTemp`.
 
 The `climate` and `water_heater` entities expose a `time_program` attribute with the
 current schedule read from ebusd:

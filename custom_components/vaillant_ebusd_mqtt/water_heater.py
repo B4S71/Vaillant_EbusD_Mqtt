@@ -63,7 +63,7 @@ async def async_setup_entry(
 
 class VaillantHotWater(VaillantEntity, WaterHeaterEntity):
     _attr_name = None
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_operation_list = list(_OP_TO_EBUSD)
     _attr_supported_features = (
         WaterHeaterEntityFeature.TARGET_TEMPERATURE
@@ -82,11 +82,11 @@ class VaillantHotWater(VaillantEntity, WaterHeaterEntity):
         return _EBUSD_TO_OP.get(mode) if mode else None
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return self.coordinator.get_float(T_HWC_STORAGE_TEMP)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         value = self.coordinator.get_float(T_HWC_TEMP_DESIRED)
         return value if value and value > 0 else None
 
